@@ -117,6 +117,18 @@ class Camera extends Element {
 
     controlMode: 'orbit' | 'fly' = 'orbit';
 
+    topDownLocked = false;
+
+    private saved3DPose: {
+        focalPoint: Vec3;
+        azim: number;
+        elev: number;
+        distance: number;
+        fov: number;
+        ortho: boolean;
+        minElev: number;
+    } | null = null;
+
     // during fly-mode look, stores the camera position that must stay fixed
     // while the azim/elev tween smoothly converges
     lookCameraPos: Vec3 | null = null;
@@ -293,6 +305,8 @@ class Camera extends Element {
 
     // Fly mode: rotate camera around itself, keeping the camera position fixed
     look(dx: number, dy: number) {
+        if (this.topDownLocked) return;
+
         const sensitivity = this.scene.config.controls.orbitSensitivity;
         const d = (this.distance * this.sceneRadius) / this.fovFactor;
 
@@ -311,6 +325,8 @@ class Camera extends Element {
     }
 
     setAzimElev(azim: number, elev: number, dampingFactorFactor = 1) {
+        if (this.topDownLocked) return;
+
         // clamp
         azim = mod(azim, 360);
         elev = Math.max(this.minElev, Math.min(this.maxElev, elev));
@@ -342,6 +358,8 @@ class Camera extends Element {
     }
 
     setPose(position: Vec3, target: Vec3, dampingFactorFactor = 1) {
+        if (this.topDownLocked) return;
+
         vec.sub2(target, position);
         const l = vec.length();
         const azim = Math.atan2(-vec.x / l, -vec.z / l) * math.RAD_TO_DEG;
@@ -349,6 +367,92 @@ class Camera extends Element {
         this.setFocalPoint(target, dampingFactorFactor);
         this.setAzimElev(azim, elev, dampingFactorFactor);
         this.setDistance((l / this.sceneRadius) * this.fovFactor, dampingFactorFactor);
+    }
+
+    setTopDownMode(enabled: boolean) {
+        if (enabled === this.topDownLocked) {
+            return;
+        }
+
+        if (enabled) {
+            this.saved3DPose = {
+                focalPoint: this.focalPoint.clone(),
+                azim: this.azim,
+                elev: this.elevation,
+                distance: this.distance,
+                fov: this.fov,
+                ortho: this.ortho,
+                minElev: this.minElev
+            };
+
+            this.ortho = true;
+            this.minElev = -90;
+            this.lookCameraPos = null;
+            this.azimElevTween.goto({ azim: 0, elev: -89.99 }, 0);
+            this.azimElevTween.source.azim = 0;
+            this.azimElevTween.source.elev = -89.99;
+
+            let hasVisible = false;
+            for (const element of this.scene.elements) {
+                if (element.worldBound) {
+                    hasVisible = true;
+                    break;
+                }
+            }
+
+            if (hasVisible) {
+                const bound = this.scene.bound;
+                const radius = Math.max(1, bound.halfExtents.length());
+                this.sceneRadius = Math.max(1e-3, bound.halfExtents.length());
+                this.setFocalPoint(bound.center, 0);
+                this.setDistance(radius / this.sceneRadius, 0);
+            } else {
+                this.sceneRadius = Math.max(this.sceneRadius, 5);
+                this.setFocalPoint(new Vec3(0, 0, 0), 0);
+                this.setDistance(5 / this.sceneRadius, 0);
+            }
+
+            this.topDownLocked = true;
+            if (this.controller) {
+                this.onUpdate(0);
+            }
+            this.scene.forceRender = true;
+            this.scene.events.fire('camera.topDownModeChanged', true);
+        } else {
+            this.topDownLocked = false;
+            const pose = this.saved3DPose;
+            this.saved3DPose = null;
+
+            if (pose) {
+                this.minElev = pose.minElev;
+                this.fov = pose.fov;
+                this.setFocalPoint(pose.focalPoint, 0);
+                this.setAzimElev(pose.azim, pose.elev, 0);
+                this.setDistance(pose.distance, 0);
+                this.ortho = pose.ortho;
+            } else {
+                this.minElev = (this.scene.config.controls.minPolarAngle * 180) / Math.PI - 90;
+                this.ortho = false;
+            }
+
+            if (this.controller) {
+                this.onUpdate(0);
+            }
+            this.scene.forceRender = true;
+            this.scene.events.fire('camera.topDownModeChanged', false);
+        }
+    }
+
+    private onSceneClear() {
+        if (this.topDownLocked) {
+            const minElev =
+                this.saved3DPose?.minElev ?? (this.scene.config.controls.minPolarAngle * 180) / Math.PI - 90;
+            this.topDownLocked = false;
+            this.saved3DPose = null;
+            this.minElev = minElev;
+            this.ortho = false;
+            this.scene.events.fire('camera.topDownModeChanged', false);
+        }
     }
 
     // set or clear the pose override and apply it immediately so subsequent
@@ -478,6 +582,10 @@ class Camera extends Element {
         // picker
         this.picker = new Picker(scene);
 
+        if (!scene.events.functions.has('camera.topDownLocked')) {
+            scene.events.function('camera.topDownLocked', () => this.topDownLocked);
+        }
+        scene.events.on('scene.clear', this.onSceneClear, this);
         scene.events.on('scene.boundChanged', this.onBoundChanged, this);
 
         // prepare camera-specific uniforms
@@ -572,7 +680,9 @@ class Camera extends Element {
         this.picker.destroy();
         this.picker = null;
 
+        scene.events.off('scene.clear', this.onSceneClear, this);
         scene.events.off('scene.boundChanged', this.onBoundChanged, this);
+        scene.events.functions.delete('camera.topDownLocked');
     }
 
     // handle the scene's bound changing. the camera must be configured to render
@@ -802,7 +912,7 @@ class Camera extends Element {
             // behind the camera. Span the whole scene bound (near goes negative
             // when the camera is inside it) so scene content is never clipped in
             // front of or behind the camera.
-            const radius = Math.max(boundRadius, 1e-2);
+            const radius = Math.max(boundRadius, this.topDownLocked ? 10 : 1e-2);
             this.far = dist + radius;
             this.near = dist - radius;
         } else {

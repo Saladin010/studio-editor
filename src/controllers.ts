@@ -113,6 +113,7 @@ class PointerController {
                 if (event.button === pressedButton || event.type === 'pointercancel') {
                     // MMB tap (no significant movement) -> focus on cursor point (orbit only)
                     if (
+                        !camera.topDownLocked &&
                         pressedButton === 1 &&
                         camera.controlMode === 'orbit' &&
                         !mmbDragged &&
@@ -154,7 +155,9 @@ class PointerController {
                 x = event.offsetX;
                 y = event.offsetY;
 
-                if (camera.controlMode === 'fly') {
+                if (camera.topDownLocked) {
+                    pan(x, y, dx, dy);
+                } else if (camera.controlMode === 'fly') {
                     // Fly mode: left-drag to look around; middle and right work as
                     // in orbit mode, with look in place of orbit
                     if (pressedButton === 0) {
@@ -227,7 +230,9 @@ class PointerController {
                     touch.x = event.offsetX;
                     touch.y = event.offsetY;
 
-                    if (camera.controlMode === 'fly') {
+                    if (camera.topDownLocked) {
+                        pan(event.offsetX, event.offsetY, dx, dy);
+                    } else if (camera.controlMode === 'fly') {
                         look(dx, dy);
                     } else {
                         orbit(dx, dy);
@@ -246,7 +251,10 @@ class PointerController {
                     const my = (touches[0].y + touches[1].y) * 0.5;
                     const ml = dist(touches[0].x, touches[0].y, touches[1].x, touches[1].y);
 
-                    if (camera.controlMode === 'fly') {
+                    if (camera.topDownLocked) {
+                        pan(mx, my, mx - midx, my - midy);
+                        zoom((ml - midlen) * 0.01);
+                    } else if (camera.controlMode === 'fly') {
                         // In fly mode, pinch moves forward/backward by moving focal point
                         const zoomDelta = (ml - midlen) * 0.01;
                         const worldTransform = camera.mainCamera.getWorldTransform();
@@ -309,7 +317,15 @@ class PointerController {
             const isPinch = (event.ctrlKey && !ctrlDown) || event.metaKey;
             const isOrbit = event.ctrlKey && ctrlDown;
 
-            if (camera.controlMode === 'fly') {
+            if (camera.topDownLocked) {
+                if (event.shiftKey) {
+                    pan(event.offsetX, event.offsetY, deltaX, deltaY);
+                } else if (isPinch) {
+                    zoom(deltaY * -0.02);
+                } else {
+                    zoom(wheelDelta * -0.002);
+                }
+            } else if (camera.controlMode === 'fly') {
                 if (isOrbit) {
                     look(deltaX, deltaY);
                 } else if (event.shiftKey) {
@@ -345,6 +361,7 @@ class PointerController {
         const canvas = camera.scene.app.graphicsDevice.canvas;
 
         const dblclick = (event: globalThis.MouseEvent) => {
+            if (camera.topDownLocked) return;
             if (event.target === target || event.target === canvas) {
                 // Switch to orbit mode when double-clicking to focus
                 if (camera.controlMode === 'fly') {
@@ -381,6 +398,7 @@ class PointerController {
 
         // Helper to switch to fly mode when a fly key is pressed
         const handleFlyKey = (down: boolean) => {
+            if (camera.topDownLocked) return;
             if (down && camera.controlMode !== 'fly') {
                 camera.scene.events.fire('camera.setControlMode', 'fly');
             }
@@ -390,27 +408,27 @@ class PointerController {
         const events = camera.scene.events;
 
         const onFlyForward = (down: boolean) => {
-            flyForward = down;
+            flyForward = !camera.topDownLocked && down;
             handleFlyKey(down);
         };
         const onFlyBackward = (down: boolean) => {
-            flyBackward = down;
+            flyBackward = !camera.topDownLocked && down;
             handleFlyKey(down);
         };
         const onFlyLeft = (down: boolean) => {
-            flyLeft = down;
+            flyLeft = !camera.topDownLocked && down;
             handleFlyKey(down);
         };
         const onFlyRight = (down: boolean) => {
-            flyRight = down;
+            flyRight = !camera.topDownLocked && down;
             handleFlyKey(down);
         };
         const onFlyDown = (down: boolean) => {
-            flyDown = down;
+            flyDown = !camera.topDownLocked && down;
             handleFlyKey(down);
         };
         const onFlyUp = (down: boolean) => {
-            flyUp = down;
+            flyUp = !camera.topDownLocked && down;
             handleFlyKey(down);
         };
         const onModifierFast = (down: boolean) => {
@@ -430,7 +448,7 @@ class PointerController {
         events.on('camera.modifier.slow', onModifierSlow);
 
         this.update = (deltaTime: number) => {
-            if (camera.controlMode !== 'fly') return;
+            if (camera.topDownLocked || camera.controlMode !== 'fly') return;
 
             // Fly mode: WASD for movement, Q/E for up/down - moves focal point
             const forward = (flyForward ? 1 : 0) - (flyBackward ? 1 : 0);

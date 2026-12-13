@@ -7,6 +7,17 @@ import type { Scene } from '../scene';
 import type { Splat } from '../splat';
 
 import {
+    computeDockedTransform,
+    computeDoorwayHotspotPair,
+    computeLevelFloorTransform,
+    computeMetricScaleTransform,
+    computeWorldAabbFromTransform
+} from './assembly-geometry';
+import type { DockAlignment, DockSide, MetricDimensions } from './assembly-geometry';
+import { validCommand } from './bridge-validation';
+import { FurnitureManager } from './furniture-manager';
+import type { StagedFurnitureLoadItem } from './furniture-manager';
+import {
     extractModelFilename,
     isGlbUrl,
     loadGlbModelElement,
@@ -14,6 +25,8 @@ import {
     raycastGlbModelsWithHit
 } from './glb-model';
 import type { CropBoxBounds, GlbModelElement, RoomTransformDto } from './glb-model';
+import { TopDownOverlay } from './topdown-overlay';
+import type { AssemblyHotspotOverlayItem } from './topdown-overlay';
 
 export type { CropBoxBounds, RoomTransformDto };
 
@@ -63,9 +76,13 @@ export interface StudioBridgeAPI {
     enableSplatPick(callback?: (coords: [number, number, number]) => void): void;
     disableSplatPick(): void;
     loadAssemblyRooms?(payload: LoadAssemblyRoomsPayload): Promise<LoadAssemblyRoomsResult>;
-    addRoomInstance?(
-        payload: AssemblyRoomLoadItem & { select?: boolean; focus?: boolean }
-    ): Promise<{ success: boolean; instanceId: string; triangles: number }>;
+    addRoomInstance?(payload: AssemblyRoomLoadItem & { select?: boolean; focus?: boolean }): Promise<{
+        success: boolean;
+        instanceId: string;
+        triangles: number;
+        transform?: RoomTransformDto;
+        dimensions?: MetricDimensions;
+    }>;
     removeRoomInstance?(instanceId: string): { success: boolean };
     selectRoomInstance?(instanceId: string | null, focus?: boolean): { success: boolean; instanceId: string | null };
     setRoomTransform?(
@@ -74,21 +91,116 @@ export interface StudioBridgeAPI {
     ): { success: boolean; transform: RoomTransformDto | null };
     setRoomVisibility?(instanceId: string, visible: boolean): { success: boolean };
     alignFloorY?(
-        instanceId: string,
+        instanceId?: string,
         targetFloorY?: number,
-        referenceInstanceId?: string
-    ): { success: boolean; instanceId: string; transform: RoomTransformDto | null; worldMinY: number };
+        referenceInstanceId?: string,
+        levelAll?: boolean
+    ):
+        | {
+              success: boolean;
+              instanceId: string;
+              transform: RoomTransformDto | null;
+              dimensions?: MetricDimensions;
+              worldMinY: number;
+          }
+        | {
+              success: boolean;
+              rooms: {
+                  instanceId: string;
+                  transform: RoomTransformDto;
+                  dimensions: MetricDimensions;
+                  worldMinY: number;
+              }[];
+          };
     setGizmoMode?(mode: GizmoMode): { success: boolean; mode: GizmoMode };
     setRoomCropBox?(
         instanceId: string,
-        bounds: CropBoxBounds | { min: number[]; max: number[] } | null
-    ): { success: boolean };
+        bounds: CropBoxBounds | { min: number[]; max: number[] } | null,
+        commit?: boolean
+    ): { success: boolean; dimensions?: MetricDimensions };
     setCameraPose?(
         position: [number, number, number],
         target: [number, number, number],
         fov?: number,
         speed?: number
     ): { success: boolean };
+    setRoomMetricDimensions?(payload: {
+        instanceId: string;
+        widthMeters?: number;
+        depthMeters?: number;
+        heightMeters?: number;
+        lockAspectRatio: boolean;
+    }): {
+        success: boolean;
+        instanceId?: string;
+        transform?: RoomTransformDto;
+        dimensions?: MetricDimensions;
+    };
+    dockRoom?(payload: {
+        instanceId: string;
+        targetInstanceId: string;
+        side: DockSide;
+        alignment: DockAlignment;
+        offsetCm: number;
+    }): {
+        success: boolean;
+        instanceId?: string;
+        transform?: RoomTransformDto;
+        dimensions?: MetricDimensions;
+        nonOrthogonalWarning?: boolean;
+        error?: string;
+    };
+    setTopDownMode?(enabled: boolean): { success: boolean; enabled: boolean };
+    computeDoorwayPair?(payload: {
+        sourceInstanceId: string;
+        targetInstanceId: string;
+        insetMeters?: number;
+        heightMeters?: number;
+    }): {
+        success: boolean;
+        posA?: [number, number, number];
+        posB?: [number, number, number];
+        gapMeters?: number;
+        isTouching?: boolean;
+        error?: string;
+    };
+    setAssemblyHotspots?(hotspots: AssemblyHotspotOverlayItem[]): { success: boolean; count: number };
+    loadStagedFurniture?(items: StagedFurnitureLoadItem[]): Promise<{
+        success: boolean;
+        loadedCount: number;
+        failedInstanceIds: string[];
+    }>;
+    addFurniture?(payload: StagedFurnitureLoadItem & { select?: boolean; focus?: boolean }): Promise<{
+        success: boolean;
+        instanceId: string;
+        localBounds: { min: [number, number, number]; max: [number, number, number] };
+        floorSnappedY: number;
+        transform: RoomTransformDto;
+        floorLocked: boolean;
+    }>;
+    updateFurnitureTransform?(
+        instanceId: string,
+        transform: Partial<RoomTransformDto>,
+        floorLocked?: boolean
+    ): {
+        success: boolean;
+        instanceId: string;
+        transform: RoomTransformDto | null;
+        floorLocked?: boolean;
+    };
+    removeFurniture?(instanceId: string): { success: boolean };
+    selectFurniture?(
+        instanceId: string | null,
+        focus?: boolean
+    ): { success: boolean; instanceId: string | null; roomInstanceId?: string };
+    snapFurnitureToFloor?(instanceId: string): {
+        success: boolean;
+        instanceId: string;
+        floorSnappedY?: number;
+        transform?: RoomTransformDto | null;
+        floorLocked?: boolean;
+    };
+    setFurnitureVisible?(visible: boolean): { success: boolean; visible: boolean };
 }
 
 export interface StudioMessage {
@@ -100,7 +212,14 @@ export interface StudioMessage {
     bounds?: CropBoxBounds;
     degrees?: number;
     instanceId?: string | null;
+    roomInstanceId?: string;
     transform?: RoomTransformDto;
+    localBounds?: { min: [number, number, number]; max: [number, number, number] };
+    floorSnappedY?: number;
+    floorLocked?: boolean;
+    dimensions?: MetricDimensions;
+    roomDimensions?: Record<string, MetricDimensions>;
+    enabled?: boolean;
     isFinal?: boolean;
     loaded?: number;
     total?: number;
@@ -108,18 +227,70 @@ export interface StudioMessage {
     failedInstanceIds?: string[];
     totalTriangles?: number;
     triangles?: number;
+    message?: string;
     data?: unknown;
     error?: string;
 }
 
-export const notifyParent = (msg: StudioMessage) => {
-    if (window.parent && window.parent !== window) {
-        window.parent.postMessage(msg, '*');
+/**
+ * Production dashboard origin allowed to drive studio-editor over postMessage.
+ * Local dev origins (localhost:4200 / 127.0.0.1:4200) are ONLY allowed when
+ * studio-editor itself is running on localhost/127.0.0.1, keeping production strict.
+ */
+const dashboardOrigin = 'https://dashboard-angular-4gb.pages.dev';
+const localDevOrigins = new Set(['http://localhost:4200', 'http://127.0.0.1:4200']);
+let resolvedParentOrigin = dashboardOrigin;
+let listenerController: AbortController | undefined;
+
+const isAllowedDashboardOrigin = (origin: string): boolean => {
+    if (origin === dashboardOrigin) return true;
+    if (typeof window !== 'undefined') {
+        const host = window.location?.hostname;
+        if ((host === 'localhost' || host === '127.0.0.1') && localDevOrigins.has(origin)) {
+            return true;
+        }
+    }
+    return false;
+};
+
+const initializeParentOriginFromReferrer = () => {
+    resolvedParentOrigin = dashboardOrigin;
+    if (typeof document === 'undefined' || !document.referrer) return;
+    try {
+        const refOrigin = new URL(document.referrer).origin;
+        if (isAllowedDashboardOrigin(refOrigin)) {
+            resolvedParentOrigin = refOrigin;
+        }
+    } catch {
+        // ignore invalid referrer
     }
 };
 
-const respond = (targetWindow: Window | null, origin: string, id: string | undefined, data?: unknown, error?: string) => {
-    if (!targetWindow) return;
+const resetListenerController = (): AbortController => {
+    listenerController?.abort();
+    const controller = new AbortController();
+    listenerController = controller;
+    initializeParentOriginFromReferrer();
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', () => controller.abort(), { signal: controller.signal });
+    }
+    return controller;
+};
+
+export const notifyParent = (msg: StudioMessage) => {
+    if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+        window.parent.postMessage(msg, resolvedParentOrigin);
+    }
+};
+
+const respond = (
+    targetWindow: Window | null,
+    origin: string,
+    id: string | undefined,
+    data?: unknown,
+    error?: string
+) => {
+    if (!targetWindow || targetWindow !== window.parent || !isAllowedDashboardOrigin(origin)) return;
     targetWindow.postMessage(
         {
             type: 'studio:response',
@@ -127,187 +298,334 @@ const respond = (targetWindow: Window | null, origin: string, id: string | undef
             data,
             error
         },
-        origin === 'null' ? '*' : origin
+        origin
     );
 };
 
-export const registerStudioBridgeListener = (bridge: StudioBridgeAPI): void => {
+export const registerStudioBridgeListener = (bridge: StudioBridgeAPI, reuseController = false): void => {
     (window as Window & { studioBridge?: StudioBridgeAPI }).studioBridge = bridge;
 
-    window.addEventListener('message', async (event: MessageEvent) => {
-        const data = event.data as { type?: unknown; payload?: Record<string, unknown>; id?: string } | null;
-        if (!data || typeof data !== 'object') return;
-
-        const { type, payload, id } = data;
-        if (!type || typeof type !== 'string' || !type.startsWith('studio:')) return;
-
-        const source = event.source as Window | null;
-
-        try {
-            switch (type) {
-                case 'studio:ping': {
-                    respond(source, event.origin, id, { status: 'ready' });
-                    break;
-                }
-                case 'studio:loadSog': {
-                    const ok = await bridge.loadSog(payload?.signedModelUrl as string);
-                    respond(source, event.origin, id, { success: ok });
-                    break;
-                }
-                case 'studio:getCropBox': {
-                    const bounds = bridge.getCropBox();
-                    respond(source, event.origin, id, { bounds });
-                    break;
-                }
-                case 'studio:setCropBox': {
-                    if (payload?.bounds) {
-                        bridge.setCropBox(payload.bounds as CropBoxBounds);
-                    }
-                    respond(source, event.origin, id, { success: true });
-                    break;
-                }
-                case 'studio:getFloorTilt': {
-                    const degrees = bridge.getFloorTilt();
-                    respond(source, event.origin, id, { degrees });
-                    break;
-                }
-                case 'studio:setFloorTilt': {
-                    bridge.setFloorTilt((payload?.degrees as number | undefined) ?? 0);
-                    respond(source, event.origin, id, { success: true });
-                    break;
-                }
-                case 'studio:calibrateDoorScale': {
-                    const res = bridge.calibrateDoorScale(
-                        payload?.doorHeightMeters as number | undefined,
-                        payload?.instanceId as string | undefined
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:captureSpawnPose': {
-                    const instanceId = payload?.instanceId as string | undefined;
-                    const pose = bridge.captureSpawnPose(instanceId);
-                    respond(source, event.origin, id, { pose, instanceId: instanceId ?? null });
-                    break;
-                }
-                case 'studio:enableSplatPick': {
-                    bridge.enableSplatPick();
-                    respond(source, event.origin, id, { enabled: true });
-                    break;
-                }
-                case 'studio:disableSplatPick': {
-                    bridge.disableSplatPick();
-                    respond(source, event.origin, id, { disabled: true });
-                    break;
-                }
-                case 'studio:loadAssemblyRooms': {
-                    if (!bridge.loadAssemblyRooms) {
-                        throw new Error('loadAssemblyRooms is not supported in this renderer');
-                    }
-                    const res = await bridge.loadAssemblyRooms(
-                        (payload as unknown as LoadAssemblyRoomsPayload) ?? { rooms: [] }
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:addRoomInstance': {
-                    if (!bridge.addRoomInstance) {
-                        throw new Error('addRoomInstance is not supported in this renderer');
-                    }
-                    const res = await bridge.addRoomInstance(
-                        payload as unknown as AssemblyRoomLoadItem & { select?: boolean; focus?: boolean }
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:removeRoomInstance': {
-                    if (!bridge.removeRoomInstance) {
-                        throw new Error('removeRoomInstance is not supported in this renderer');
-                    }
-                    const res = bridge.removeRoomInstance(payload?.instanceId as string);
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:selectRoomInstance': {
-                    if (!bridge.selectRoomInstance) {
-                        throw new Error('selectRoomInstance is not supported in this renderer');
-                    }
-                    const res = bridge.selectRoomInstance(
-                        (payload?.instanceId as string | null | undefined) ?? null,
-                        Boolean(payload?.focus)
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:setRoomTransform': {
-                    if (!bridge.setRoomTransform) {
-                        throw new Error('setRoomTransform is not supported in this renderer');
-                    }
-                    const res = bridge.setRoomTransform(
-                        payload?.instanceId as string,
-                        (payload?.transform as Partial<RoomTransformDto> | undefined) ?? {}
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:setRoomVisibility': {
-                    if (!bridge.setRoomVisibility) {
-                        throw new Error('setRoomVisibility is not supported in this renderer');
-                    }
-                    const res = bridge.setRoomVisibility(payload?.instanceId as string, Boolean(payload?.visible));
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:alignFloorY': {
-                    if (!bridge.alignFloorY) {
-                        throw new Error('alignFloorY is not supported in this renderer');
-                    }
-                    const res = bridge.alignFloorY(
-                        payload?.instanceId as string,
-                        payload?.targetFloorY as number | undefined,
-                        payload?.referenceInstanceId as string | undefined
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:setGizmoMode': {
-                    if (!bridge.setGizmoMode) {
-                        throw new Error('setGizmoMode is not supported in this renderer');
-                    }
-                    const res = bridge.setGizmoMode((payload?.mode as GizmoMode | undefined) ?? 'none');
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:setRoomCropBox': {
-                    if (!bridge.setRoomCropBox) {
-                        throw new Error('setRoomCropBox is not supported in this renderer');
-                    }
-                    const res = bridge.setRoomCropBox(
-                        payload?.instanceId as string,
-                        (payload?.bounds as CropBoxBounds | { min: number[]; max: number[] } | null | undefined) ?? null
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
-                case 'studio:setCameraPose': {
-                    if (!bridge.setCameraPose) {
-                        throw new Error('setCameraPose is not supported in this renderer');
-                    }
-                    const res = bridge.setCameraPose(
-                        payload?.position as [number, number, number],
-                        payload?.target as [number, number, number],
-                        payload?.fov as number | undefined,
-                        payload?.speed as number | undefined
-                    );
-                    respond(source, event.origin, id, res);
-                    break;
-                }
+    const controller =
+        reuseController && listenerController && !listenerController.signal.aborted
+            ? listenerController
+            : resetListenerController();
+    window.addEventListener(
+        'message',
+        async (event: MessageEvent) => {
+            if (window.parent === window || event.source !== window.parent || !isAllowedDashboardOrigin(event.origin)) {
+                return;
             }
-        } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err);
-            respond(source, event.origin, id, undefined, message);
-        }
-    });
+            resolvedParentOrigin = event.origin;
+            const data = event.data as { type?: unknown; payload?: Record<string, unknown>; id?: string } | null;
+            if (!data || typeof data !== 'object') return;
+
+            const { type, payload, id } = data;
+            if (!type || typeof type !== 'string' || !type.startsWith('studio:')) return;
+
+            if (
+                (id !== undefined && typeof id !== 'string') ||
+                (payload !== undefined && (!payload || typeof payload !== 'object' || Array.isArray(payload))) ||
+                !validCommand(type, payload ?? {})
+            )
+                return;
+            const source = event.source as Window | null;
+
+            try {
+                switch (type) {
+                    case 'studio:ping': {
+                        respond(source, event.origin, id, { status: 'ready' });
+                        break;
+                    }
+                    case 'studio:loadSog': {
+                        const ok = await bridge.loadSog(payload?.signedModelUrl as string);
+                        respond(source, event.origin, id, { success: ok });
+                        break;
+                    }
+                    case 'studio:getCropBox': {
+                        const bounds = bridge.getCropBox();
+                        respond(source, event.origin, id, { bounds });
+                        break;
+                    }
+                    case 'studio:setCropBox': {
+                        if (payload?.bounds) {
+                            bridge.setCropBox(payload.bounds as CropBoxBounds);
+                        }
+                        respond(source, event.origin, id, { success: true });
+                        break;
+                    }
+                    case 'studio:getFloorTilt': {
+                        const degrees = bridge.getFloorTilt();
+                        respond(source, event.origin, id, { degrees });
+                        break;
+                    }
+                    case 'studio:setFloorTilt': {
+                        bridge.setFloorTilt((payload?.degrees as number | undefined) ?? 0);
+                        respond(source, event.origin, id, { success: true });
+                        break;
+                    }
+                    case 'studio:calibrateDoorScale': {
+                        const res = bridge.calibrateDoorScale(
+                            payload?.doorHeightMeters as number | undefined,
+                            payload?.instanceId as string | undefined
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:captureSpawnPose': {
+                        const instanceId = payload?.instanceId as string | undefined;
+                        const pose = bridge.captureSpawnPose(instanceId);
+                        respond(source, event.origin, id, { pose, instanceId: instanceId ?? null });
+                        break;
+                    }
+                    case 'studio:enableSplatPick': {
+                        bridge.enableSplatPick();
+                        respond(source, event.origin, id, { enabled: true });
+                        break;
+                    }
+                    case 'studio:disableSplatPick': {
+                        bridge.disableSplatPick();
+                        respond(source, event.origin, id, { disabled: true });
+                        break;
+                    }
+                    case 'studio:loadAssemblyRooms': {
+                        if (!bridge.loadAssemblyRooms) {
+                            throw new Error('loadAssemblyRooms is not supported in this renderer');
+                        }
+                        const res = await bridge.loadAssemblyRooms(
+                            (payload as unknown as LoadAssemblyRoomsPayload) ?? { rooms: [] }
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:addRoomInstance': {
+                        if (!bridge.addRoomInstance) {
+                            throw new Error('addRoomInstance is not supported in this renderer');
+                        }
+                        const res = await bridge.addRoomInstance(
+                            payload as unknown as AssemblyRoomLoadItem & { select?: boolean; focus?: boolean }
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:removeRoomInstance': {
+                        if (!bridge.removeRoomInstance) {
+                            throw new Error('removeRoomInstance is not supported in this renderer');
+                        }
+                        const res = bridge.removeRoomInstance(payload?.instanceId as string);
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:selectRoomInstance': {
+                        if (!bridge.selectRoomInstance) {
+                            throw new Error('selectRoomInstance is not supported in this renderer');
+                        }
+                        const res = bridge.selectRoomInstance(
+                            (payload?.instanceId as string | null | undefined) ?? null,
+                            Boolean(payload?.focus)
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setRoomTransform': {
+                        if (!bridge.setRoomTransform) {
+                            throw new Error('setRoomTransform is not supported in this renderer');
+                        }
+                        const res = bridge.setRoomTransform(
+                            payload?.instanceId as string,
+                            (payload?.transform as Partial<RoomTransformDto> | undefined) ?? {}
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setRoomVisibility': {
+                        if (!bridge.setRoomVisibility) {
+                            throw new Error('setRoomVisibility is not supported in this renderer');
+                        }
+                        const res = bridge.setRoomVisibility(payload?.instanceId as string, Boolean(payload?.visible));
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:alignFloorY': {
+                        if (!bridge.alignFloorY) {
+                            throw new Error('alignFloorY is not supported in this renderer');
+                        }
+                        const res = bridge.alignFloorY(
+                            payload?.instanceId as string | undefined,
+                            payload?.targetFloorY as number | undefined,
+                            payload?.referenceInstanceId as string | undefined,
+                            Boolean(payload?.levelAll)
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setGizmoMode': {
+                        if (!bridge.setGizmoMode) {
+                            throw new Error('setGizmoMode is not supported in this renderer');
+                        }
+                        const res = bridge.setGizmoMode((payload?.mode as GizmoMode | undefined) ?? 'none');
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setRoomCropBox': {
+                        if (!bridge.setRoomCropBox) {
+                            throw new Error('setRoomCropBox is not supported in this renderer');
+                        }
+                        const res = bridge.setRoomCropBox(
+                            payload?.instanceId as string,
+                            (payload?.bounds as CropBoxBounds | { min: number[]; max: number[] } | null | undefined) ??
+                                null,
+                            Boolean(payload?.commit)
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setCameraPose': {
+                        if (!bridge.setCameraPose) {
+                            throw new Error('setCameraPose is not supported in this renderer');
+                        }
+                        const res = bridge.setCameraPose(
+                            payload?.position as [number, number, number],
+                            payload?.target as [number, number, number],
+                            payload?.fov as number | undefined,
+                            payload?.speed as number | undefined
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setRoomMetricDimensions': {
+                        if (!bridge.setRoomMetricDimensions) {
+                            throw new Error('setRoomMetricDimensions is not supported in this renderer');
+                        }
+                        const res = bridge.setRoomMetricDimensions({
+                            instanceId: payload?.instanceId as string,
+                            widthMeters: payload?.widthMeters as number | undefined,
+                            depthMeters: payload?.depthMeters as number | undefined,
+                            heightMeters: payload?.heightMeters as number | undefined,
+                            lockAspectRatio: Boolean(payload?.lockAspectRatio)
+                        });
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:dockRoom': {
+                        if (!bridge.dockRoom) {
+                            throw new Error('dockRoom is not supported in this renderer');
+                        }
+                        const res = bridge.dockRoom({
+                            instanceId: payload?.instanceId as string,
+                            targetInstanceId: payload?.targetInstanceId as string,
+                            side: payload?.side as DockSide,
+                            alignment: payload?.alignment as DockAlignment,
+                            offsetCm: Number(payload?.offsetCm) || 0
+                        });
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setTopDownMode': {
+                        if (!bridge.setTopDownMode) {
+                            throw new Error('setTopDownMode is not supported in this renderer');
+                        }
+                        const res = bridge.setTopDownMode(Boolean(payload?.enabled));
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:computeDoorwayPair': {
+                        if (!bridge.computeDoorwayPair) {
+                            throw new Error('computeDoorwayPair is not supported in this renderer');
+                        }
+                        const res = bridge.computeDoorwayPair({
+                            sourceInstanceId: payload?.sourceInstanceId as string,
+                            targetInstanceId: payload?.targetInstanceId as string,
+                            insetMeters: payload?.insetMeters as number | undefined,
+                            heightMeters: payload?.heightMeters as number | undefined
+                        });
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setAssemblyHotspots': {
+                        if (!bridge.setAssemblyHotspots) {
+                            throw new Error('setAssemblyHotspots is not supported in this renderer');
+                        }
+                        const res = bridge.setAssemblyHotspots(
+                            (payload?.hotspots as AssemblyHotspotOverlayItem[] | undefined) ?? []
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:loadStagedFurniture': {
+                        if (!bridge.loadStagedFurniture) {
+                            throw new Error('loadStagedFurniture is not supported in this renderer');
+                        }
+                        const res = await bridge.loadStagedFurniture(
+                            (payload?.items as StagedFurnitureLoadItem[] | undefined) ?? []
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:addFurniture': {
+                        if (!bridge.addFurniture) {
+                            throw new Error('addFurniture is not supported in this renderer');
+                        }
+                        const res = await bridge.addFurniture(
+                            payload as unknown as StagedFurnitureLoadItem & { select?: boolean; focus?: boolean }
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:updateFurnitureTransform': {
+                        if (!bridge.updateFurnitureTransform) {
+                            throw new Error('updateFurnitureTransform is not supported in this renderer');
+                        }
+                        const res = bridge.updateFurnitureTransform(
+                            payload?.instanceId as string,
+                            (payload?.transform as Partial<RoomTransformDto> | undefined) ?? {},
+                            payload?.floorLocked as boolean | undefined
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:removeFurniture': {
+                        if (!bridge.removeFurniture) {
+                            throw new Error('removeFurniture is not supported in this renderer');
+                        }
+                        const res = bridge.removeFurniture(payload?.instanceId as string);
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:selectFurniture': {
+                        if (!bridge.selectFurniture) {
+                            throw new Error('selectFurniture is not supported in this renderer');
+                        }
+                        const res = bridge.selectFurniture(
+                            (payload?.instanceId as string | null | undefined) ?? null,
+                            Boolean(payload?.focus)
+                        );
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:snapFurnitureToFloor': {
+                        if (!bridge.snapFurnitureToFloor) {
+                            throw new Error('snapFurnitureToFloor is not supported in this renderer');
+                        }
+                        const res = bridge.snapFurnitureToFloor(payload?.instanceId as string);
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setFurnitureVisible': {
+                        if (!bridge.setFurnitureVisible) {
+                            throw new Error('setFurnitureVisible is not supported in this renderer');
+                        }
+                        const res = bridge.setFurnitureVisible(Boolean(payload?.visible));
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                }
+            } catch (err: unknown) {
+                const message = err instanceof Error ? err.message : String(err);
+                respond(source, event.origin, id, undefined, message);
+            }
+        },
+        { signal: controller.signal }
+    );
 
     notifyParent({ type: 'studio:ready' });
 };
@@ -317,6 +635,7 @@ const tmpPosePos = new Vec3();
 const tmpPoseTarget = new Vec3();
 
 export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI => {
+    const controller = resetListenerController();
     let cropBoxShape: BoxShape | null = null;
     let currentCropBounds: CropBoxBounds = [-5, 5, -5, 5, -5, 5];
     let currentFloorTilt = 0;
@@ -393,12 +712,44 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
         cropBoxShape.updateBound();
     };
 
+    const topDownOverlay = new TopDownOverlay(
+        scene,
+        getCanvas,
+        () => roomsById,
+        () => activeInstanceId,
+        controller.signal
+    );
+
+    const furnitureManager = new FurnitureManager({
+        events,
+        scene,
+        getRoomById: (id) => roomsById.get(id) ?? null,
+        notify: (msg) => notifyParent(msg)
+    });
+
+    controller.signal.addEventListener(
+        'abort',
+        () => {
+            furnitureManager.dispose();
+        },
+        { once: true }
+    );
+
     const emitRoomTransform = (model: GlbModelElement, isFinal: boolean) => {
         notifyParent({
             type: 'studio:roomTransformChanged',
             instanceId: model.instanceId,
             transform: model.getTransformDto(),
+            dimensions: model.getMetricDimensions(),
             isFinal
+        });
+    };
+
+    const emitRoomDimensions = (model: GlbModelElement) => {
+        notifyParent({
+            type: 'studio:roomDimensionsChanged',
+            instanceId: model.instanceId,
+            dimensions: model.getMetricDimensions()
         });
     };
 
@@ -431,6 +782,7 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
         } else if (transformThrottleTimer === null) {
             transformThrottleTimer = setTimeout(() => {
                 transformThrottleTimer = null;
+                if (roomsById.get(model.instanceId) !== model) return;
                 lastTransformEmitAt = performance.now();
                 emitRoomTransform(model, false);
             }, 66 - elapsed);
@@ -450,9 +802,31 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
 
     events.on('scene.clear', () => {
         flushPendingTransformThrottle();
+        furnitureManager.clear();
         roomsById.clear();
         activeInstanceId = null;
-        cropBoxShape = null;
+        if (cropBoxShape) {
+            scene.remove(cropBoxShape);
+            cropBoxShape.pivot?.destroy();
+            cropBoxShape.destroy();
+            cropBoxShape = null;
+        }
+        topDownOverlay.setHotspots([]);
+        topDownOverlay.setEnabled(false);
+    });
+
+    events.on('glb.dimensionsChanged', (model: GlbModelElement) => {
+        if (roomsById.get(model.instanceId) === model) {
+            emitRoomDimensions(model);
+        }
+    });
+
+    events.on('camera.topDownModeChanged', (enabled: boolean) => {
+        topDownOverlay.setEnabled(enabled);
+        notifyParent({
+            type: 'studio:topDownModeChanged',
+            enabled
+        });
     });
 
     events.on('scene.elementRemoved', (el) => {
@@ -478,7 +852,7 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
             } else {
                 updateCropBoxVisual(null);
             }
-        } else if (!sel && activeInstanceId !== null) {
+        } else if (activeInstanceId !== null) {
             activeInstanceId = null;
             updateCropBoxVisual(null);
         }
@@ -597,11 +971,7 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
 
         if (!coords) {
             const focal = scene.camera.focalPoint;
-            coords = [
-                Number(focal.x.toFixed(3)),
-                Number(focal.y.toFixed(3)),
-                Number(focal.z.toFixed(3))
-            ];
+            coords = [Number(focal.x.toFixed(3)), Number(focal.y.toFixed(3)), Number(focal.z.toFixed(3))];
         }
 
         if (currentPickCallback) {
@@ -629,21 +999,31 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
         if (dx * dx + dy * dy > 25) return; // Dragged camera
 
         const models = scene.getElementsByType(ElementType.model) as GlbModelElement[];
-        if (models.length <= 1) return;
+        if (models.length <= 1 && furnitureManager.count === 0) return;
 
         const canvas = getCanvas();
         if (!canvas) return;
 
-        const hit = raycastGlbModelsWithHit(scene, models, event.clientX, event.clientY, canvas.getBoundingClientRect());
-        if (hit?.model && hit.model.instanceId !== activeInstanceId) {
-            selectModelInternal(hit.model, false, true);
+        const rect = canvas.getBoundingClientRect();
+        const furnHit = furnitureManager.raycast(event.clientX, event.clientY, rect);
+        const roomHit = models.length > 0 ? raycastGlbModelsWithHit(scene, models, event.clientX, event.clientY, rect) : null;
+
+        if (furnHit && (!roomHit || furnHit.distance <= roomHit.distance)) {
+            if (furnHit.element.instanceId !== furnitureManager.activeSelectionId) {
+                furnitureManager.selectFurniture(furnHit.element.instanceId, false, true);
+            }
+            return;
+        }
+
+        if (roomHit?.model && (roomHit.model.instanceId !== activeInstanceId || furnitureManager.activeSelectionId !== null)) {
+            selectModelInternal(roomHit.model, false, true);
         }
     };
 
     const canvas = getCanvas();
     if (canvas) {
-        canvas.addEventListener('pointerdown', handlePointerDown);
-        canvas.addEventListener('pointerup', handlePointerUp);
+        canvas.addEventListener('pointerdown', handlePointerDown, { signal: controller.signal });
+        canvas.addEventListener('pointerup', handlePointerUp, { signal: controller.signal });
     }
 
     const loadSingleRoomModel = async (item: AssemblyRoomLoadItem): Promise<GlbModelElement> => {
@@ -659,7 +1039,7 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
             model.setTransformDto(item.transform, false);
         }
         if (item.cropBounds !== undefined) {
-            model.setCropBounds(item.cropBounds);
+            model.setCropBounds(item.cropBounds, true);
         }
         model.visible = item.visible !== false;
         return model;
@@ -674,7 +1054,10 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
             assemblyLoadGeneration++;
             events.fire('scene.clear');
 
-            const rawFilename = extractModelFilename(signedModelUrl, isGlbUrl(signedModelUrl) ? 'scene.glb' : 'scene.sog');
+            const rawFilename = extractModelFilename(
+                signedModelUrl,
+                isGlbUrl(signedModelUrl) ? 'scene.glb' : 'scene.sog'
+            );
             if (isGlbUrl(signedModelUrl)) {
                 const modelElement = await loadGlbModelElement(scene, signedModelUrl, rawFilename, 'legacy');
                 await scene.add(modelElement);
@@ -890,7 +1273,8 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
                     type: 'studio:assemblyLoaded',
                     loadedCount: 0,
                     failedInstanceIds: [],
-                    totalTriangles: 0
+                    totalTriangles: 0,
+                    roomDimensions: {}
                 });
                 return { success: true, loadedCount: 0, failedInstanceIds: [], totalTriangles: 0 };
             }
@@ -948,16 +1332,26 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
 
             const requestedActive = payload.activeInstanceId ? roomsById.get(payload.activeInstanceId) : null;
             const fallbackActive = Array.from(roomsById.values()).find((m) => m.visible) ?? null;
-            selectModelInternal(requestedActive && requestedActive.visible ? requestedActive : fallbackActive, false, true);
+            selectModelInternal(
+                requestedActive && requestedActive.visible ? requestedActive : fallbackActive,
+                false,
+                true
+            );
 
             focusSceneBound(0);
             scene.forceRender = true;
+
+            const roomDimensions: Record<string, MetricDimensions> = {};
+            for (const [roomId, model] of roomsById) {
+                roomDimensions[roomId] = model.getMetricDimensions();
+            }
 
             notifyParent({
                 type: 'studio:assemblyLoaded',
                 loadedCount,
                 failedInstanceIds,
-                totalTriangles
+                totalTriangles,
+                roomDimensions
             });
 
             return {
@@ -970,7 +1364,13 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
 
         addRoomInstance: async (
             payload: AssemblyRoomLoadItem & { select?: boolean; focus?: boolean }
-        ): Promise<{ success: boolean; instanceId: string; triangles: number }> => {
+        ): Promise<{
+            success: boolean;
+            instanceId: string;
+            triangles: number;
+            transform: RoomTransformDto;
+            dimensions: MetricDimensions;
+        }> => {
             if (!payload?.instanceId || !payload?.signedModelUrl) {
                 throw new Error('instanceId and signedModelUrl are required');
             }
@@ -986,17 +1386,35 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
             await scene.add(model);
             roomsById.set(model.instanceId, model);
 
+            const pos = payload.transform?.position;
+            const isDefaultOrigin = !pos || (pos[0] === 0 && pos[1] === 0 && pos[2] === 0);
+            if (isDefaultOrigin) {
+                const leveled = computeLevelFloorTransform(
+                    model.getEffectiveLocalBoundMinMax(),
+                    model.getTransformDto(),
+                    0
+                );
+                model.setTransformDto(leveled, false);
+            }
+
             if (payload.select !== false && model.visible) {
                 selectModelInternal(model, Boolean(payload.focus), true);
             } else if (payload.focus) {
                 focusModel(model);
             }
 
+            const transform = model.getTransformDto();
+            const dimensions = model.getMetricDimensions();
+            emitRoomTransform(model, true);
+            emitRoomDimensions(model);
+
             scene.forceRender = true;
             return {
                 success: true,
                 instanceId: model.instanceId,
-                triangles: model.triangleCount
+                triangles: model.triangleCount,
+                transform,
+                dimensions
             };
         },
 
@@ -1064,47 +1482,55 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
             return { success: true };
         },
 
-        alignFloorY: (
-            instanceId: string,
-            targetFloorY?: number,
-            referenceInstanceId?: string
-        ): { success: boolean; instanceId: string; transform: RoomTransformDto | null; worldMinY: number } => {
-            const model = roomsById.get(instanceId);
-            if (!model) {
-                return { success: false, instanceId, transform: null, worldMinY: 0 };
-            }
-
+        alignFloorY: (instanceId?: string, targetFloorY?: number, referenceInstanceId?: string, levelAll = false) => {
             let desiredFloorY = typeof targetFloorY === 'number' && Number.isFinite(targetFloorY) ? targetFloorY : 0;
             if (referenceInstanceId) {
                 const ref = roomsById.get(referenceInstanceId);
-                const refBound = ref?.worldBound;
-                if (refBound) {
-                    desiredFloorY = refBound.center.y - refBound.halfExtents.y;
+                if (ref) {
+                    const refWorld = computeWorldAabbFromTransform(
+                        ref.getEffectiveLocalBoundMinMax(),
+                        ref.getTransformDto()
+                    );
+                    desiredFloorY = refWorld.min[1];
                 }
             }
 
-            const wasVisible = model.visible;
-            if (!wasVisible) model.entity.enabled = true;
-            model.worldBoundStorage.setFromTransformedAabb(model.localBoundStorage, model.entity.getWorldTransform());
-            const currentMinY = model.worldBoundStorage.center.y - model.worldBoundStorage.halfExtents.y;
-            const dy = desiredFloorY - currentMinY;
-            if (!wasVisible) model.entity.enabled = false;
+            const levelModel = (model: GlbModelElement) => {
+                const leveled = computeLevelFloorTransform(
+                    model.getEffectiveLocalBoundMinMax(),
+                    model.getTransformDto(),
+                    desiredFloorY
+                );
+                model.setTransformDto(leveled, true);
+                if (model.instanceId === activeInstanceId && model.cropBounds) {
+                    updateCropBoxVisual(model.cropBounds, model);
+                }
+                const dto = model.getTransformDto();
+                const dimensions = model.getMetricDimensions();
+                const worldAabb = computeWorldAabbFromTransform(model.getEffectiveLocalBoundMinMax(), dto);
+                emitRoomTransform(model, true);
+                return {
+                    instanceId: model.instanceId,
+                    transform: dto,
+                    dimensions,
+                    worldMinY: Number(worldAabb.min[1].toFixed(4))
+                };
+            };
 
-            const curPos = model.entity.getLocalPosition();
-            model.setTransformDto({ position: [curPos.x, curPos.y + dy, curPos.z] }, true);
-
-            if (model.instanceId === activeInstanceId && model.cropBounds) {
-                updateCropBoxVisual(model.cropBounds, model);
+            if (levelAll) {
+                const rooms = Array.from(roomsById.values()).map((model) => levelModel(model));
+                return { success: true, rooms };
             }
 
-            const dto = model.getTransformDto();
-            emitRoomTransform(model, true);
+            const model = instanceId ? roomsById.get(instanceId) : getActiveGlbModel();
+            if (!model) {
+                return { success: false, instanceId: instanceId ?? '', transform: null, worldMinY: 0 };
+            }
 
+            const leveledResult = levelModel(model);
             return {
                 success: true,
-                instanceId: model.instanceId,
-                transform: dto,
-                worldMinY: Number((currentMinY + dy).toFixed(4))
+                ...leveledResult
             };
         },
 
@@ -1133,18 +1559,23 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
 
         setRoomCropBox: (
             instanceId: string,
-            bounds: CropBoxBounds | { min: number[]; max: number[] } | null
-        ): { success: boolean } => {
+            bounds: CropBoxBounds | { min: number[]; max: number[] } | null,
+            commit = false
+        ): { success: boolean; dimensions?: MetricDimensions } => {
             const model = roomsById.get(instanceId);
             if (!model) {
                 return { success: false };
             }
             const normalized = normalizeCropBounds(bounds);
-            model.setCropBounds(normalized);
+            model.setCropBounds(normalized, commit);
             if (model.instanceId === activeInstanceId) {
                 updateCropBoxVisual(normalized, model);
             }
-            return { success: true };
+            const dimensions = model.getMetricDimensions();
+            if (commit) {
+                emitRoomDimensions(model);
+            }
+            return { success: true, dimensions };
         },
 
         setCameraPose: (
@@ -1153,6 +1584,9 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
             fov?: number,
             speed = 1
         ): { success: boolean } => {
+            if (scene.camera.topDownLocked) {
+                return { success: false };
+            }
             if (!Array.isArray(position) || position.length < 3 || !Array.isArray(target) || target.length < 3) {
                 return { success: false };
             }
@@ -1167,9 +1601,168 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
             scene.camera.setPose(tmpPosePos, tmpPoseTarget, speed);
             scene.forceRender = true;
             return { success: true };
+        },
+
+        setRoomMetricDimensions: (payload: {
+            instanceId: string;
+            widthMeters?: number;
+            depthMeters?: number;
+            heightMeters?: number;
+            lockAspectRatio: boolean;
+        }) => {
+            const model = roomsById.get(payload.instanceId);
+            if (!model) {
+                return { success: false };
+            }
+            const nextTransform = computeMetricScaleTransform(
+                model.getEffectiveLocalBoundMinMax(),
+                model.getTransformDto(),
+                {
+                    width: payload.widthMeters,
+                    depth: payload.depthMeters,
+                    height: payload.heightMeters,
+                    lockAspectRatio: payload.lockAspectRatio
+                }
+            );
+            model.setTransformDto(nextTransform, true);
+            if (model.instanceId === activeInstanceId && model.cropBounds) {
+                updateCropBoxVisual(model.cropBounds, model);
+            }
+            const transform = model.getTransformDto();
+            const dimensions = model.getMetricDimensions();
+            emitRoomTransform(model, true);
+            return {
+                success: true,
+                instanceId: model.instanceId,
+                transform,
+                dimensions
+            };
+        },
+
+        dockRoom: (payload: {
+            instanceId: string;
+            targetInstanceId: string;
+            side: DockSide;
+            alignment: DockAlignment;
+            offsetCm: number;
+        }) => {
+            if (payload.instanceId === payload.targetInstanceId) {
+                return { success: false, error: 'Cannot dock a room to itself.' };
+            }
+            const source = roomsById.get(payload.instanceId);
+            const target = roomsById.get(payload.targetInstanceId);
+            if (!source || !target) {
+                return { success: false, error: 'Room not found.' };
+            }
+            if (!source.visible || !target.visible) {
+                return { success: false, error: 'Cannot dock hidden rooms.' };
+            }
+
+            const docked = computeDockedTransform(
+                source.getEffectiveLocalBoundMinMax(),
+                source.getTransformDto(),
+                target.getEffectiveLocalBoundMinMax(),
+                target.getTransformDto(),
+                {
+                    side: payload.side,
+                    alignment: payload.alignment,
+                    offsetCm: payload.offsetCm
+                }
+            );
+            source.setTransformDto(docked.transform, true);
+            if (source.instanceId === activeInstanceId && source.cropBounds) {
+                updateCropBoxVisual(source.cropBounds, source);
+            }
+
+            const transform = source.getTransformDto();
+            const dimensions = source.getMetricDimensions();
+            emitRoomTransform(source, true);
+            return {
+                success: true,
+                instanceId: source.instanceId,
+                transform,
+                dimensions,
+                nonOrthogonalWarning: docked.nonOrthogonalWarning
+            };
+        },
+
+        setTopDownMode: (enabled: boolean): { success: boolean; enabled: boolean } => {
+            scene.camera.setTopDownMode(enabled);
+            topDownOverlay.setEnabled(scene.camera.topDownLocked);
+            return { success: true, enabled: scene.camera.topDownLocked };
+        },
+
+        computeDoorwayPair: (payload: {
+            sourceInstanceId: string;
+            targetInstanceId: string;
+            insetMeters?: number;
+            heightMeters?: number;
+        }) => {
+            if (payload.sourceInstanceId === payload.targetInstanceId) {
+                return { success: false, error: 'Cannot link a doorway to the same room.' };
+            }
+            const source = roomsById.get(payload.sourceInstanceId);
+            const target = roomsById.get(payload.targetInstanceId);
+            if (!source || !target) {
+                return { success: false, error: 'Room not found.' };
+            }
+            if (!source.visible || !target.visible) {
+                return { success: false, error: 'Cannot link doorway between hidden rooms.' };
+            }
+
+            const boxA = computeWorldAabbFromTransform(source.getEffectiveLocalBoundMinMax(), source.getTransformDto());
+            const boxB = computeWorldAabbFromTransform(target.getEffectiveLocalBoundMinMax(), target.getTransformDto());
+            const pair = computeDoorwayHotspotPair(
+                boxA,
+                boxB,
+                payload.insetMeters ?? 0.35,
+                payload.heightMeters ?? 1.2
+            );
+            return {
+                success: true,
+                ...pair
+            };
+        },
+
+        setAssemblyHotspots: (hotspots: AssemblyHotspotOverlayItem[]): { success: boolean; count: number } => {
+            const list = Array.isArray(hotspots) ? hotspots.slice(0, 200) : [];
+            topDownOverlay.setHotspots(list);
+            return { success: true, count: list.length };
+        },
+
+        loadStagedFurniture: (items: StagedFurnitureLoadItem[]) => {
+            return furnitureManager.loadStagedFurniture(items);
+        },
+
+        addFurniture: (payload: StagedFurnitureLoadItem & { select?: boolean; focus?: boolean }) => {
+            return furnitureManager.addFurniture(payload);
+        },
+
+        updateFurnitureTransform: (
+            instanceId: string,
+            transform: Partial<RoomTransformDto>,
+            floorLocked?: boolean
+        ) => {
+            return furnitureManager.updateFurnitureTransform(instanceId, transform, floorLocked);
+        },
+
+        removeFurniture: (instanceId: string) => {
+            return furnitureManager.removeFurniture(instanceId);
+        },
+
+        selectFurniture: (instanceId: string | null, focus = false) => {
+            return furnitureManager.selectFurniture(instanceId, focus, false);
+        },
+
+        snapFurnitureToFloor: (instanceId: string) => {
+            return furnitureManager.snapFurnitureToFloor(instanceId);
+        },
+
+        setFurnitureVisible: (visible: boolean) => {
+            return furnitureManager.setFurnitureVisible(visible);
         }
     };
 
-    registerStudioBridgeListener(bridge);
+    registerStudioBridgeListener(bridge, true);
     return bridge;
 };

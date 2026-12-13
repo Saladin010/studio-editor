@@ -14,12 +14,22 @@ import type { Scene } from '../scene';
 import type { Serializer } from '../serializer';
 import type { Transform } from '../transform';
 
+import {
+    approximateCroppedLocalBound,
+    clampScaleAxis,
+    computeLocalMetricDimensions,
+    computeWorldAabbFromLocal,
+    computeWrapperLocalBound
+} from './assembly-geometry';
+import type { AabbMinMax, MeshBoundSource, MetricDimensions, ScaleAxesTuple } from './assembly-geometry';
+
 export type CropBoxBounds = [number, number, number, number, number, number];
 
 export interface RoomTransformDto {
     position: [number, number, number];
     rotationEulerDeg: [number, number, number];
     scale: number;
+    scaleAxes?: [number, number, number] | null;
 }
 
 export interface GlbRaycastHit {
@@ -114,24 +124,34 @@ const LOCAL_CLIP_SPECS: [number, number, number, number, number, number][] = [
     [5, 0, 0, 0, 0, -1] // maxZ -> -Z
 ];
 
+const EMPTY_CLIPPING_PLANES: Plane[] = [];
+
 /**
  * Transform 6-DOF local-space crop bounds by rootEntity's world matrix so
  * rotating, translating, or scaling the room keeps its clipping planes aligned.
+ * When `reusablePlanes` (length 6) and `cachedMeshInstances` are supplied,
+ * updates planes in place with zero per-frame allocations.
  */
 export const applyLocalCropBoundsToEntity = (
     rootEntity: Entity | null | undefined,
-    bounds?: CropBoxBounds | { min: number[]; max: number[] } | number[] | null
+    bounds?: CropBoxBounds | { min: number[]; max: number[] } | number[] | null,
+    reusablePlanes?: Plane[] | null,
+    cachedMeshInstances?: readonly MeshInstance[] | null
 ): void => {
     if (!rootEntity) return;
 
     const normalized = normalizeCropBounds(bounds);
-    let planes: Plane[] = [];
+    let planes: Plane[] = EMPTY_CLIPPING_PLANES;
 
     if (normalized) {
         tmpWorldMat.copy(rootEntity.getWorldTransform());
         tmpNormalMat.copy(tmpWorldMat).invert().transpose();
 
-        planes = LOCAL_CLIP_SPECS.map(([boundIdx, , , nx, ny, nz]) => {
+        const usePool = Array.isArray(reusablePlanes) && reusablePlanes.length === 6;
+        planes = usePool ? reusablePlanes : new Array<Plane>(6);
+
+        for (let i = 0; i < 6; i++) {
+            const [boundIdx, , , nx, ny, nz] = LOCAL_CLIP_SPECS[i];
             const coord = normalized[boundIdx];
             if (boundIdx < 2) {
                 tmpLocalPt.set(coord, 0, 0);
@@ -149,8 +169,20 @@ export const applyLocalCropBoundsToEntity = (
             } else {
                 tmpWorldN.copy(tmpLocalN);
             }
-            return new Plane().setFromPointNormal(tmpWorldPt.clone(), tmpWorldN.clone());
-        });
+
+            if (usePool) {
+                planes[i].setFromPointNormal(tmpWorldPt, tmpWorldN);
+            } else {
+                planes[i] = new Plane().setFromPointNormal(tmpWorldPt, tmpWorldN);
+            }
+        }
+    }
+
+    if (cachedMeshInstances) {
+        for (let i = 0; i < cachedMeshInstances.length; i++) {
+            cachedMeshInstances[i].clippingPlanes = planes;
+        }
+        return;
     }
 
     const renders = rootEntity.findComponents('render') as RenderComponent[];
@@ -418,7 +450,61 @@ export const buildEntityBvhCache = (rootEntity: Entity): number => {
 
 const round4 = (n: number): number => Math.round(n * 10000) / 10000;
 const tmpPivotPos = new Vec3();
-const tmpBoundCheck = new BoundingBox();
+const tmpBoundMin = new Vec3();
+const tmpBoundMax = new Vec3();
+const tmpWrapperInv = new Mat4();
+const tmpLocalMinTuple: [number, number, number] = [0, 0, 0];
+const tmpLocalMaxTuple: [number, number, number] = [0, 0, 0];
+
+const collectWrapperMeshBounds = (
+    wrapper: Entity,
+    existingRelativeMatrices?: Map<MeshInstance, Mat4>
+): { rawLocalBound: BoundingBox; meshRelativeMatrices: Map<MeshInstance, Mat4> } => {
+    const meshRelativeMatrices = existingRelativeMatrices ?? new Map<MeshInstance, Mat4>();
+    const sources: MeshBoundSource[] = [];
+
+    if (!existingRelativeMatrices) {
+        tmpWrapperInv.copy(wrapper.getWorldTransform()).invert();
+    }
+
+    const renders = wrapper.findComponents('render') as RenderComponent[];
+    for (const render of renders) {
+        for (const mi of render.meshInstances) {
+            let relMat = meshRelativeMatrices.get(mi);
+            if (!relMat) {
+                relMat = new Mat4().mul2(tmpWrapperInv, mi.node.getWorldTransform());
+                meshRelativeMatrices.set(mi, relMat);
+            }
+            const bvh = meshBvhCacheMap.get(mi) ?? buildMeshBvh(mi);
+            let fallbackAabb: AabbMinMax | null = null;
+            if (!bvh && mi.mesh?.aabb) {
+                const meshMin = mi.mesh.aabb.getMin();
+                const meshMax = mi.mesh.aabb.getMax();
+                fallbackAabb = {
+                    min: [meshMin.x, meshMin.y, meshMin.z],
+                    max: [meshMax.x, meshMax.y, meshMax.z]
+                };
+            }
+            sources.push({
+                positions: bvh ? bvh.positions : null,
+                relMat,
+                fallbackAabb
+            });
+        }
+    }
+
+    const computed = computeWrapperLocalBound(sources, null);
+    const rawLocalBound = new BoundingBox();
+    tmpBoundMin.set(computed.min[0], computed.min[1], computed.min[2]);
+    tmpBoundMax.set(computed.max[0], computed.max[1], computed.max[2]);
+    rawLocalBound.setMinMax(tmpBoundMin, tmpBoundMax);
+    return { rawLocalBound, meshRelativeMatrices };
+};
+
+export interface GlbModelOptions {
+    rawLocalBound?: BoundingBox;
+    meshRelativeMatrices?: Map<MeshInstance, Mat4>;
+}
 
 export class GlbModelElement extends Element {
     asset: Asset;
@@ -427,16 +513,38 @@ export class GlbModelElement extends Element {
     displayLabel: string;
     cropBounds: CropBoxBounds | null = null;
     triangleCount = 0;
-    localBoundStorage = new BoundingBox();
+    rawLocalBound = new BoundingBox();
+    effectiveLocalBound = new BoundingBox();
+    localBoundStorage = this.effectiveLocalBound;
     worldBoundStorage = new BoundingBox();
+    meshRelativeMatrices: Map<MeshInstance, Mat4>;
+    private renderMeshInstances: MeshInstance[] = [];
+    private cropPlanesPool: Plane[] = [new Plane(), new Plane(), new Plane(), new Plane(), new Plane(), new Plane()];
     private _visible = true;
+    private cropDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-    constructor(asset: Asset, entity: Entity, instanceId = 'default', displayLabel = '') {
+    constructor(asset: Asset, entity: Entity, instanceId = 'default', displayLabel = '', options?: GlbModelOptions) {
         super(ElementType.model);
         this.asset = asset;
         this.entity = entity;
         this.instanceId = instanceId;
         this.displayLabel = displayLabel || entity.name || instanceId;
+        if (options?.rawLocalBound && options?.meshRelativeMatrices) {
+            this.rawLocalBound.copy(options.rawLocalBound);
+            this.meshRelativeMatrices = options.meshRelativeMatrices;
+        } else {
+            const collected = collectWrapperMeshBounds(entity, options?.meshRelativeMatrices);
+            this.rawLocalBound.copy(collected.rawLocalBound);
+            this.meshRelativeMatrices = collected.meshRelativeMatrices;
+        }
+        const renders = entity.findComponents('render') as RenderComponent[];
+        for (const render of renders) {
+            for (const mi of render.meshInstances) {
+                this.renderMeshInstances.push(mi);
+            }
+        }
+        this.effectiveLocalBound.copy(this.rawLocalBound);
+        this.localBoundStorage = this.effectiveLocalBound;
     }
 
     get visible(): boolean {
@@ -457,18 +565,88 @@ export class GlbModelElement extends Element {
         }
     }
 
+    getEffectiveLocalBoundMinMax(): AabbMinMax {
+        const min = this.effectiveLocalBound.getMin();
+        const max = this.effectiveLocalBound.getMax();
+        return {
+            min: [min.x, min.y, min.z],
+            max: [max.x, max.y, max.z]
+        };
+    }
+
+    private getRawLocalBoundMinMax(): AabbMinMax {
+        const min = this.rawLocalBound.getMin();
+        const max = this.rawLocalBound.getMax();
+        return {
+            min: [min.x, min.y, min.z],
+            max: [max.x, max.y, max.z]
+        };
+    }
+
+    private updateWorldBound(): void {
+        if (!this.entity) return;
+        const min = this.effectiveLocalBound.getMin();
+        const max = this.effectiveLocalBound.getMax();
+        tmpLocalMinTuple[0] = min.x;
+        tmpLocalMinTuple[1] = min.y;
+        tmpLocalMinTuple[2] = min.z;
+        tmpLocalMaxTuple[0] = max.x;
+        tmpLocalMaxTuple[1] = max.y;
+        tmpLocalMaxTuple[2] = max.z;
+        const world = computeWorldAabbFromLocal(tmpLocalMinTuple, tmpLocalMaxTuple, this.entity.getWorldTransform());
+        tmpBoundMin.set(world.min[0], world.min[1], world.min[2]);
+        tmpBoundMax.set(world.max[0], world.max[1], world.max[2]);
+        this.worldBoundStorage.setMinMax(tmpBoundMin, tmpBoundMax);
+    }
+
+    private recomputeExactCroppedBound(): void {
+        if (!this.cropBounds) {
+            this.effectiveLocalBound.copy(this.rawLocalBound);
+            return;
+        }
+        const sources: MeshBoundSource[] = [];
+        const renders = this.entity.findComponents('render') as RenderComponent[];
+        for (const render of renders) {
+            for (const mi of render.meshInstances) {
+                const relMat = this.meshRelativeMatrices.get(mi);
+                if (!relMat) continue;
+                const bvh = meshBvhCacheMap.get(mi) ?? buildMeshBvh(mi);
+                sources.push({
+                    positions: bvh ? bvh.positions : null,
+                    relMat
+                });
+            }
+        }
+        const computed = computeWrapperLocalBound(sources, this.cropBounds, this.getRawLocalBoundMinMax());
+        tmpBoundMin.set(computed.min[0], computed.min[1], computed.min[2]);
+        tmpBoundMax.set(computed.max[0], computed.max[1], computed.max[2]);
+        this.effectiveLocalBound.setMinMax(tmpBoundMin, tmpBoundMax);
+    }
+
+    private clearCropDebounce(): void {
+        if (this.cropDebounceTimer !== null) {
+            clearTimeout(this.cropDebounceTimer);
+            this.cropDebounceTimer = null;
+        }
+    }
+
     override add() {
         this.scene.contentRoot.addChild(this.entity);
-        computeEntityMeshBound(this.entity, this.localBoundStorage);
-        this.worldBoundStorage.setFromTransformedAabb(this.localBoundStorage, this.entity.getWorldTransform());
         this.entity.enabled = this._visible;
         if (this.cropBounds) {
-            applyLocalCropBoundsToEntity(this.entity, this.cropBounds);
+            applyLocalCropBoundsToEntity(this.entity, this.cropBounds, this.cropPlanesPool, this.renderMeshInstances);
+            this.recomputeExactCroppedBound();
+        } else {
+            this.effectiveLocalBound.copy(this.rawLocalBound);
         }
+        this.updateWorldBound();
         this.scene.boundDirty = true;
     }
 
     override remove() {
+        this.clearCropDebounce();
+        this.meshRelativeMatrices.clear();
+        this.renderMeshInstances.length = 0;
         this.entity.remove();
         this.entity.destroy();
         if (this.scene) {
@@ -485,18 +663,18 @@ export class GlbModelElement extends Element {
 
     override get worldBound(): BoundingBox | null {
         if (!this.entity || !this._visible) return null;
-        this.worldBoundStorage.setFromTransformedAabb(this.localBoundStorage, this.entity.getWorldTransform());
+        this.updateWorldBound();
         return this.worldBoundStorage;
     }
 
     getPivot(result: Transform) {
         const { entity } = this;
         const hasValidBound =
-            this.localBoundStorage.halfExtents.x > 0 ||
-            this.localBoundStorage.halfExtents.y > 0 ||
-            this.localBoundStorage.halfExtents.z > 0;
+            this.effectiveLocalBound.halfExtents.x > 0 ||
+            this.effectiveLocalBound.halfExtents.y > 0 ||
+            this.effectiveLocalBound.halfExtents.z > 0;
         if (hasValidBound) {
-            entity.getLocalTransform().transformPoint(this.localBoundStorage.center, tmpPivotPos);
+            entity.getLocalTransform().transformPoint(this.effectiveLocalBound.center, tmpPivotPos);
         } else {
             tmpPivotPos.copy(entity.getLocalPosition());
         }
@@ -515,9 +693,9 @@ export class GlbModelElement extends Element {
             entity.setLocalScale(scale);
         }
 
-        this.worldBoundStorage.setFromTransformedAabb(this.localBoundStorage, entity.getWorldTransform());
+        this.updateWorldBound();
         if (this.cropBounds) {
-            applyLocalCropBoundsToEntity(entity, this.cropBounds);
+            applyLocalCropBoundsToEntity(entity, this.cropBounds, this.cropPlanesPool, this.renderMeshInstances);
         }
         if (this.scene) {
             this.scene.boundDirty = true;
@@ -526,13 +704,52 @@ export class GlbModelElement extends Element {
         }
     }
 
-    setCropBounds(bounds: CropBoxBounds | { min: number[]; max: number[] } | number[] | null) {
+    setCropBounds(bounds: CropBoxBounds | { min: number[]; max: number[] } | number[] | null, exact = false) {
+        this.clearCropDebounce();
         this.cropBounds = normalizeCropBounds(bounds);
-        applyLocalCropBoundsToEntity(this.entity, this.cropBounds);
+        applyLocalCropBoundsToEntity(this.entity, this.cropBounds, this.cropPlanesPool, this.renderMeshInstances);
+
+        if (!this.cropBounds) {
+            this.effectiveLocalBound.copy(this.rawLocalBound);
+        } else if (exact) {
+            this.recomputeExactCroppedBound();
+        } else {
+            const approx = approximateCroppedLocalBound(this.getRawLocalBoundMinMax(), this.cropBounds);
+            tmpBoundMin.set(approx.min[0], approx.min[1], approx.min[2]);
+            tmpBoundMax.set(approx.max[0], approx.max[1], approx.max[2]);
+            this.effectiveLocalBound.setMinMax(tmpBoundMin, tmpBoundMax);
+            this.cropDebounceTimer = setTimeout(() => {
+                this.cropDebounceTimer = null;
+                if (!this.entity || !this.scene) return;
+                this.recomputeExactCroppedBound();
+                this.updateWorldBound();
+                this.scene.boundDirty = true;
+                this.scene.forceRender = true;
+                this.scene.events.fire('glb.localFrame', this);
+                this.scene.events.fire('glb.dimensionsChanged', this);
+            }, 150);
+        }
+
+        this.updateWorldBound();
         if (this.scene) {
             this.scene.boundDirty = true;
             this.scene.forceRender = true;
         }
+    }
+
+    getMetricDimensions(): MetricDimensions {
+        const sc = this.entity.getLocalScale();
+        return computeLocalMetricDimensions(this.getEffectiveLocalBoundMinMax(), [sc.x, sc.y, sc.z] as ScaleAxesTuple);
+    }
+
+    /**
+     * Returns the room's current world-space floor Y coordinate (`worldBound.min.y`)
+     * for snapping and re-snapping staged furniture items.
+     */
+    getFloorY(): number {
+        this.updateWorldBound();
+        const minY = this.worldBoundStorage.getMin().y;
+        return Number.isFinite(minY) ? round4(minY) : 0;
     }
 
     getTransformDto(): RoomTransformDto {
@@ -542,7 +759,8 @@ export class GlbModelElement extends Element {
         return {
             position: [round4(pos.x), round4(pos.y), round4(pos.z)],
             rotationEulerDeg: [round4(euler.x), round4(euler.y), round4(euler.z)],
-            scale: round4((sc.x + sc.y + sc.z) / 3)
+            scale: round4((sc.x + sc.y + sc.z) / 3),
+            scaleAxes: [round4(sc.x), round4(sc.y), round4(sc.z)]
         };
     }
 
@@ -561,14 +779,24 @@ export class GlbModelElement extends Element {
                 Number(t.rotationEulerDeg[2]) || 0
             );
         }
-        if (typeof t.scale === 'number' && Number.isFinite(t.scale)) {
-            const safeScale = Math.max(0.01, t.scale);
+        if (
+            Array.isArray(t.scaleAxes) &&
+            t.scaleAxes.length === 3 &&
+            t.scaleAxes.every((n) => typeof n === 'number' && Number.isFinite(n))
+        ) {
+            this.entity.setLocalScale(
+                clampScaleAxis(t.scaleAxes[0]),
+                clampScaleAxis(t.scaleAxes[1]),
+                clampScaleAxis(t.scaleAxes[2])
+            );
+        } else if (typeof t.scale === 'number' && Number.isFinite(t.scale)) {
+            const safeScale = clampScaleAxis(t.scale);
             this.entity.setLocalScale(safeScale, safeScale, safeScale);
         }
 
-        this.worldBoundStorage.setFromTransformedAabb(this.localBoundStorage, this.entity.getWorldTransform());
+        this.updateWorldBound();
         if (this.cropBounds) {
-            applyLocalCropBoundsToEntity(this.entity, this.cropBounds);
+            applyLocalCropBoundsToEntity(this.entity, this.cropBounds, this.cropPlanesPool, this.renderMeshInstances);
         }
         if (this.scene) {
             this.scene.boundDirty = true;
@@ -585,11 +813,17 @@ export const loadGlbEntityOnApp = (
     url: string,
     filename: string,
     instanceId = 'default'
-): Promise<{ asset: Asset; entity: Entity; triangleCount: number }> => {
+): Promise<{
+    asset: Asset;
+    entity: Entity;
+    triangleCount: number;
+    rawLocalBound: BoundingBox;
+    meshRelativeMatrices: Map<MeshInstance, Mat4>;
+}> => {
     const assetName = filename.toLowerCase().endsWith('.glb') ? filename : `${filename}.glb`;
     const asset = new Asset(assetName, 'container', { url, filename: assetName });
 
-    return new Promise<{ asset: Asset; entity: Entity; triangleCount: number }>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
         asset.once('load', () => {
             try {
                 const resource = asset.resource as ContainerResource;
@@ -602,9 +836,9 @@ export const loadGlbEntityOnApp = (
 
                 // CRIT-02: Extract typed-arrays and build BVH once on load (never on pointer clicks)
                 const triangleCount = buildEntityBvhCache(wrapper);
-                computeEntityMeshBound(wrapper, tmpBoundCheck);
+                const { rawLocalBound, meshRelativeMatrices } = collectWrapperMeshBounds(wrapper);
 
-                resolve({ asset, entity: wrapper, triangleCount });
+                resolve({ asset, entity: wrapper, triangleCount, rawLocalBound, meshRelativeMatrices });
             } catch (err) {
                 app.assets.remove(asset);
                 asset.unload();
@@ -629,8 +863,16 @@ export const loadGlbModelElement = async (
     instanceId = 'default',
     displayLabel = ''
 ): Promise<GlbModelElement> => {
-    const { asset, entity, triangleCount } = await loadGlbEntityOnApp(scene.app, url, filename, instanceId);
-    const el = new GlbModelElement(asset, entity, instanceId, displayLabel || filename);
+    const { asset, entity, triangleCount, rawLocalBound, meshRelativeMatrices } = await loadGlbEntityOnApp(
+        scene.app,
+        url,
+        filename,
+        instanceId
+    );
+    const el = new GlbModelElement(asset, entity, instanceId, displayLabel || filename, {
+        rawLocalBound,
+        meshRelativeMatrices
+    });
     el.triangleCount = triangleCount;
     return el;
 };
@@ -655,13 +897,7 @@ const localDir = new Vec3();
 const worldHitCheck = new Vec3();
 const bvhTraverseStack = new Int32Array(128);
 
-const intersectTriangle = (
-    origin: Vec3,
-    dir: Vec3,
-    p0: Vec3,
-    p1: Vec3,
-    p2: Vec3
-): number | null => {
+const intersectTriangle = (origin: Vec3, dir: Vec3, p0: Vec3, p1: Vec3, p2: Vec3): number | null => {
     edge1.sub2(p1, p0);
     edge2.sub2(p2, p0);
     hVec.cross(dir, edge2);
