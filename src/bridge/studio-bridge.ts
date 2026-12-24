@@ -790,6 +790,7 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
 
     events.on('pivot.started', () => {
         isGizmoDragging = true;
+        pointerDownInfo = null;
     });
 
     events.on('pivot.ended', () => {
@@ -1027,7 +1028,7 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
         if (dx * dx + dy * dy > 25) return; // Dragged camera
 
         const models = scene.getElementsByType(ElementType.model) as GlbModelElement[];
-        if (models.length <= 1 && furnitureManager.count === 0) return;
+        if (models.length === 0 && furnitureManager.count === 0) return;
 
         const canvas = getCanvas();
         if (!canvas) return;
@@ -1048,10 +1049,18 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
         }
     };
 
+    const handlePointerCancel = () => {
+        pointerDownInfo = null;
+    };
+
     const canvas = getCanvas();
     if (canvas) {
+        // PointerController captures pointers on #canvas-container during pointerdown bubble,
+        // retargeting pointerup/pointercancel away from canvas to its parent container.
+        const pointerTarget = canvas.parentElement ?? canvas;
         canvas.addEventListener('pointerdown', handlePointerDown, { signal: controller.signal });
-        canvas.addEventListener('pointerup', handlePointerUp, { signal: controller.signal });
+        pointerTarget.addEventListener('pointerup', handlePointerUp, { signal: controller.signal, capture: true });
+        pointerTarget.addEventListener('pointercancel', handlePointerCancel, { signal: controller.signal, capture: true });
     }
 
     const loadSingleRoomModel = async (item: AssemblyRoomLoadItem): Promise<GlbModelElement> => {

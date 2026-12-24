@@ -339,6 +339,7 @@ export const startWebglGlbStudio = async (
         gizmo.on('transform:start', () => {
             isGizmoDragging = true;
             isDragging = false;
+            pointerDownInfo = null;
             const room = activeInstanceId ? roomsById.get(activeInstanceId) : null;
             if (!room) return;
             dragStartTransform = getRoomTransformDto(room.entity);
@@ -448,6 +449,7 @@ export const startWebglGlbStudio = async (
 
         for (const room of roomsById.values()) {
             if (!room.visible || !room.entity.enabled) continue;
+            updateRoomWorldBound(room);
             if (!room.worldBound.intersectsRay(ray)) continue;
 
             const hit = raycastCameraAgainstEntities(cameraComponent, [room.entity], clientX, clientY, rect);
@@ -590,7 +592,7 @@ export const startWebglGlbStudio = async (
             const dx = e.clientX - pointerDownInfo.x;
             const dy = e.clientY - pointerDownInfo.y;
             pointerDownInfo = null;
-            if (dx * dx + dy * dy <= 25 && roomsById.size > 1) {
+            if (dx * dx + dy * dy <= 25 && roomsById.size > 0) {
                 const hit = raycastVisibleRooms(e.clientX, e.clientY, canvas.getBoundingClientRect());
                 if (hit?.room && hit.room.instanceId !== activeInstanceId) {
                     selectRoomInternal(hit.room, false, true);
