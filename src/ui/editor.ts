@@ -2,6 +2,7 @@ import { Container, Label } from '@playcanvas/pcui';
 import type { Mat4 } from 'playcanvas';
 
 import { version } from '../../package.json';
+import { isEmbedMode } from '../bridge/bridge-validation';
 import type { Events } from '../events';
 import type { ExportSettings } from '../export-settings';
 import type { ImportGroup } from '../import-analysis';
@@ -51,6 +52,11 @@ class EditorUI {
     tooltips: Tooltips;
 
     constructor(events: Events) {
+        if (typeof window !== 'undefined' && isEmbedMode(window.location.search)) {
+            document.documentElement.classList.add('re-embed-mode');
+            document.body.classList.add('re-embed-mode');
+        }
+
         // favicon
         const link = document.createElement('link');
         link.rel = 'icon';

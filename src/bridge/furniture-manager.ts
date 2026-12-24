@@ -489,6 +489,11 @@ export class FurnitureManager {
         return this.selectedInstanceId;
     }
 
+    getActiveElement(): FurnitureElement | null {
+        if (!this.selectedInstanceId) return null;
+        return this.itemsById.get(this.selectedInstanceId) ?? null;
+    }
+
     private getRoomFloorY = (roomInstanceId: string, fallbackY = 0): number => {
         const room = this.getRoomById(roomInstanceId);
         return room ? room.getFloorY() : fallbackY;

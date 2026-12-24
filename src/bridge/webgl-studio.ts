@@ -15,6 +15,7 @@ import {
 
 import { PCApp } from '../pc-app';
 
+import { isEmbedMode } from './bridge-validation';
 import {
     applyLocalCropBoundsToEntity,
     computeEntityMeshBound,
@@ -175,9 +176,16 @@ export const startWebglGlbStudio = async (
     app.root.addChild(cameraEntity);
     const cameraComponent = cameraEntity.camera as CameraComponent;
 
-    // Subtle status badge positioned bottom-right so it never overlaps Angular's gizmo toolbar,
-    // load-progress pill, or placement banner.
+    const embedded = isEmbedMode(urlParams);
+    if (embedded) {
+        document.documentElement.classList.add('re-embed-mode');
+        document.body.classList.add('re-embed-mode');
+    }
+
+    // Subtle status badge positioned bottom-right in standalone mode; hidden in embed mode
+    // so it never overlaps Angular's floating overlays.
     const badge = document.createElement('div');
+    badge.className = 're-webgl-badge';
     badge.style.cssText = [
         'position:fixed',
         'bottom:10px',
@@ -193,13 +201,17 @@ export const startWebglGlbStudio = async (
         'pointer-events:none'
     ].join(';');
     badge.textContent = 'WebGL2 Studio (.glb) | Drag: Orbit | Right/Shift+Drag: Pan | Wheel: Zoom';
-    document.body.appendChild(badge);
+    if (!embedded) {
+        document.body.appendChild(badge);
+    }
 
     // Orbit + Pan + WASD camera state
     const focalPoint = new Vec3(0, 1, 0);
     let azimDeg = 35;
     let elevDeg = -20;
     let distance = 6;
+    let gridVisible = true;
+    let cameraGoal: { focalPoint: Vec3; distance: number; azimDeg?: number; elevDeg?: number } | null = null;
     const pressedKeys = new Set<string>();
 
     const updateCameraTransform = () => {
@@ -454,9 +466,15 @@ export const startWebglGlbStudio = async (
     const computeUnifiedWorldBound = (): BoundingBox | null => {
         let valid = false;
         const unified = new BoundingBox();
+        const meshBound = new BoundingBox();
         for (const room of roomsById.values()) {
             if (!room.visible || !room.entity.enabled) continue;
-            updateRoomWorldBound(room);
+            const hasMesh = computeEntityMeshBound(room.entity, meshBound);
+            if (hasMesh) {
+                room.worldBound.copy(meshBound);
+            } else {
+                updateRoomWorldBound(room);
+            }
             if (!valid) {
                 unified.copy(room.worldBound);
                 valid = true;
@@ -467,10 +485,29 @@ export const startWebglGlbStudio = async (
         return valid ? unified : null;
     };
 
-    const focusBound = (bound: BoundingBox | null) => {
-        if (!bound) return;
+    const focusBound = (bound: BoundingBox | null, smooth = false) => {
+        if (!bound) {
+            if (smooth) {
+                cameraGoal = {
+                    focalPoint: new Vec3(0, 1, 0),
+                    distance: 6,
+                    azimDeg: 35,
+                    elevDeg: -20
+                };
+            }
+            return;
+        }
+        const targetDist = Math.max(1.5, Math.min(80, bound.halfExtents.length() * 1.6));
+        if (smooth) {
+            cameraGoal = {
+                focalPoint: bound.center.clone(),
+                distance: targetDist
+            };
+            return;
+        }
+        cameraGoal = null;
         focalPoint.copy(bound.center);
-        distance = Math.max(1.5, Math.min(80, bound.halfExtents.length() * 1.6));
+        distance = targetDist;
         updateCameraTransform();
     };
 
@@ -515,6 +552,7 @@ export const startWebglGlbStudio = async (
         if (e.button === 0) {
             pointerDownInfo = { x: e.clientX, y: e.clientY };
         }
+        cameraGoal = null;
         isDragging = true;
         dragMode = e.button === 2 || e.button === 1 || e.shiftKey ? 'pan' : 'orbit';
         lastX = e.clientX;
@@ -569,6 +607,7 @@ export const startWebglGlbStudio = async (
         'wheel',
         (e: WheelEvent) => {
             e.preventDefault();
+            cameraGoal = null;
             const factor = e.deltaY > 0 ? 1.12 : 0.89;
             distance = Math.max(0.25, Math.min(120, distance * factor));
             updateCameraTransform();
@@ -609,10 +648,39 @@ export const startWebglGlbStudio = async (
                 focalPoint.y -= moveSpeed;
                 moved = true;
             }
-            if (moved) updateCameraTransform();
+            if (moved) {
+                cameraGoal = null;
+                updateCameraTransform();
+            }
         }
 
-        drawGrid(app);
+        if (cameraGoal) {
+            const alpha = 1 - Math.exp(-Math.min(0.1, Math.max(0.001, dt)) * 10);
+            focalPoint.lerp(focalPoint, cameraGoal.focalPoint, alpha);
+            distance += (cameraGoal.distance - distance) * alpha;
+            if (cameraGoal.azimDeg !== undefined) {
+                azimDeg += (cameraGoal.azimDeg - azimDeg) * alpha;
+            }
+            if (cameraGoal.elevDeg !== undefined) {
+                elevDeg += (cameraGoal.elevDeg - elevDeg) * alpha;
+            }
+            const focalDone = focalPoint.distance(cameraGoal.focalPoint) < 0.01;
+            const distDone = Math.abs(distance - cameraGoal.distance) < 0.01;
+            const azDone = cameraGoal.azimDeg === undefined || Math.abs(azimDeg - cameraGoal.azimDeg) < 0.1;
+            const elDone = cameraGoal.elevDeg === undefined || Math.abs(elevDeg - cameraGoal.elevDeg) < 0.1;
+            if (focalDone && distDone && azDone && elDone) {
+                focalPoint.copy(cameraGoal.focalPoint);
+                distance = cameraGoal.distance;
+                if (cameraGoal.azimDeg !== undefined) azimDeg = cameraGoal.azimDeg;
+                if (cameraGoal.elevDeg !== undefined) elevDeg = cameraGoal.elevDeg;
+                cameraGoal = null;
+            }
+            updateCameraTransform();
+        }
+
+        if (gridVisible) {
+            drawGrid(app);
+        }
 
         const activeRoom = activeInstanceId ? roomsById.get(activeInstanceId) : null;
         if (activeRoom?.visible && activeRoom.cropBounds) {
@@ -1120,8 +1188,33 @@ export const startWebglGlbStudio = async (
             if (typeof fov === 'number' && Number.isFinite(fov) && fov > 10 && fov < 140) {
                 cameraComponent.fov = fov;
             }
+            cameraGoal = null;
             updateCameraTransform();
             return { success: true };
+        },
+
+        focusActiveRoom: (): { ok: boolean; focusedId: string | null } => {
+            const activeRoom = activeInstanceId ? roomsById.get(activeInstanceId) : null;
+            if (activeRoom && activeRoom.visible && activeRoom.entity.enabled) {
+                updateRoomWorldBound(activeRoom);
+                focusBound(activeRoom.worldBound, true);
+                return { ok: true, focusedId: activeRoom.instanceId };
+            }
+
+            const unified = computeUnifiedWorldBound();
+            focusBound(unified, true);
+            return { ok: true, focusedId: null };
+        },
+
+        focusAllRooms: (): { ok: boolean } => {
+            const unified = computeUnifiedWorldBound();
+            focusBound(unified, true);
+            return { ok: true };
+        },
+
+        setGridVisible: (visible: boolean): { ok: boolean; visible: boolean } => {
+            gridVisible = visible;
+            return { ok: true, visible: gridVisible };
         }
     };
 

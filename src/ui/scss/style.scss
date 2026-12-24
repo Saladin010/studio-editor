@@ -376,3 +376,78 @@ body {
     font-weight: bold;
     font-style: normal;
 }
+
+// ---------------------------------------------------------------------------
+// Clean Embed Mode (?embed=1 / ?embed=true)
+// Hides overlapping legacy SuperSplat chrome while leaving standalone mode intact.
+// ---------------------------------------------------------------------------
+html.re-embed-mode,
+body.re-embed-mode {
+    width: 100vw;
+    height: 100vh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+}
+
+.re-embed-mode {
+    #menu,
+    #menu-bar,
+    #mode-toolbar,
+    #right-toolbar,
+    #bottom-toolbar,
+    #scene-panel,
+    #settings-panel,
+    #overlays-panel,
+    #timeline-panel,
+    #data-panel,
+    #status-bar,
+    #app-label,
+    #camera-info-overlay,
+    #perf-overlay,
+    #overdraw-legend,
+    .select-toolbar,
+    .re-webgl-badge {
+        display: none !important;
+    }
+
+    #app-container,
+    #editor-container,
+    #main-container,
+    #canvas-container {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+    }
+
+    #canvas {
+        width: 100vw !important;
+        height: 100vh !important;
+        display: block;
+    }
+
+    #view-cube-container {
+        display: block !important;
+        top: auto;
+        right: auto;
+        bottom: 92px;
+        left: 20px;
+        width: 112px;
+        height: 112px;
+        z-index: 15;
+        pointer-events: none;
+    }
+
+    @media (max-width: 768px) {
+        #view-cube-container {
+            bottom: 84px;
+            left: 10px;
+            width: 96px;
+            height: 96px;
+        }
+    }
+}

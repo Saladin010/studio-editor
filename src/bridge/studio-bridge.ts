@@ -1,4 +1,4 @@
-import { Vec3 } from 'playcanvas';
+import { BoundingBox, Vec3 } from 'playcanvas';
 
 import { BoxShape } from '../box-shape';
 import { ElementType } from '../element';
@@ -18,6 +18,7 @@ import { validCommand } from './bridge-validation';
 import { FurnitureManager } from './furniture-manager';
 import type { StagedFurnitureLoadItem } from './furniture-manager';
 import {
+    computeEntityMeshBound,
     extractModelFilename,
     isGlbUrl,
     loadGlbModelElement,
@@ -201,6 +202,9 @@ export interface StudioBridgeAPI {
         floorLocked?: boolean;
     };
     setFurnitureVisible?(visible: boolean): { success: boolean; visible: boolean };
+    focusActiveRoom?(): { ok: boolean; focusedId: string | null };
+    focusAllRooms?(): { ok: boolean };
+    setGridVisible?(visible: boolean): { ok: boolean; visible: boolean };
 }
 
 export interface StudioMessage {
@@ -615,6 +619,30 @@ export const registerStudioBridgeListener = (bridge: StudioBridgeAPI, reuseContr
                             throw new Error('setFurnitureVisible is not supported in this renderer');
                         }
                         const res = bridge.setFurnitureVisible(Boolean(payload?.visible));
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:focusActiveRoom': {
+                        if (!bridge.focusActiveRoom) {
+                            throw new Error('focusActiveRoom is not supported in this renderer');
+                        }
+                        const res = bridge.focusActiveRoom();
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:focusAllRooms': {
+                        if (!bridge.focusAllRooms) {
+                            throw new Error('focusAllRooms is not supported in this renderer');
+                        }
+                        const res = bridge.focusAllRooms();
+                        respond(source, event.origin, id, res);
+                        break;
+                    }
+                    case 'studio:setGridVisible': {
+                        if (!bridge.setGridVisible) {
+                            throw new Error('setGridVisible is not supported in this renderer');
+                        }
+                        const res = bridge.setGridVisible(Boolean(payload?.visible));
                         respond(source, event.origin, id, res);
                         break;
                     }
@@ -1760,6 +1788,74 @@ export const initStudioBridge = (events: Events, scene: Scene): StudioBridgeAPI 
 
         setFurnitureVisible: (visible: boolean) => {
             return furnitureManager.setFurnitureVisible(visible);
+        },
+
+        focusActiveRoom: (): { ok: boolean; focusedId: string | null } => {
+            const activeFurniture = furnitureManager.getActiveElement();
+            if (activeFurniture && activeFurniture.visible && activeFurniture.worldBound) {
+                const bound = activeFurniture.worldBound;
+                scene.camera.focus({
+                    focalPoint: bound.center,
+                    radius: Math.max(0.8, bound.halfExtents.length() * 1.5),
+                    speed: 0.5
+                });
+                scene.forceRender = true;
+                return { ok: true, focusedId: activeFurniture.instanceId };
+            }
+
+            const activeRoom = getActiveGlbModel();
+            if (activeRoom && activeRoom.visible && activeRoom.worldBound) {
+                focusModel(activeRoom, 0.5);
+                scene.forceRender = true;
+                return { ok: true, focusedId: activeRoom.instanceId };
+            }
+
+            if (scene.bound) {
+                focusSceneBound(0.5);
+                scene.forceRender = true;
+            }
+            return { ok: true, focusedId: null };
+        },
+
+        focusAllRooms: (): { ok: boolean } => {
+            const unified = new BoundingBox();
+            const roomBound = new BoundingBox();
+            let hasValidBound = false;
+
+            for (const room of roomsById.values()) {
+                if (!room.visible || !room.entity?.enabled) continue;
+                let gotBound = computeEntityMeshBound(room.entity, roomBound);
+                if (!gotBound && room.worldBound) {
+                    roomBound.copy(room.worldBound);
+                    gotBound = true;
+                }
+                if (!gotBound) continue;
+                if (!hasValidBound) {
+                    unified.copy(roomBound);
+                    hasValidBound = true;
+                } else {
+                    unified.add(roomBound);
+                }
+            }
+
+            if (hasValidBound) {
+                scene.camera.focus({
+                    focalPoint: unified.center,
+                    radius: Math.max(1, unified.halfExtents.length()),
+                    speed: 0.5
+                });
+                scene.forceRender = true;
+            } else if (scene.bound) {
+                focusSceneBound(0.5);
+                scene.forceRender = true;
+            }
+            return { ok: true };
+        },
+
+        setGridVisible: (visible: boolean): { ok: boolean; visible: boolean } => {
+            events.fire('grid.setVisible', visible);
+            scene.forceRender = true;
+            return { ok: true, visible };
         }
     };
 

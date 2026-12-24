@@ -1,6 +1,7 @@
 import { Container } from '@playcanvas/pcui';
 import { Mat4, Vec3 } from 'playcanvas';
 
+import { isEmbedMode } from '../bridge/bridge-validation';
 import type { Events } from '../events';
 
 const vecx = new Vec3();
@@ -18,6 +19,10 @@ class ViewCube extends Container {
         };
 
         super(args);
+
+        if (typeof window !== 'undefined' && isEmbedMode(window.location.search)) {
+            this.dom.classList.add('re-embed-view-cube');
+        }
 
         // construct svg elements
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -131,13 +136,15 @@ class ViewCube extends Container {
                 mat4.getY(vecy);
                 mat4.getZ(vecz);
 
+                const axisLen = Math.max(24, Math.min(40, Math.floor(Math.min(w, h) * 0.5) - 14));
+
                 const transform = (group: SVGElement, x: number, y: number) => {
-                    group.setAttribute('transform', `translate(${x * 40}, ${y * 40})`);
+                    group.setAttribute('transform', `translate(${x * axisLen}, ${y * axisLen})`);
                 };
 
                 const x2y2 = (line: SVGLineElement, x: number, y: number) => {
-                    line.setAttribute('x2', (x * 40).toString());
-                    line.setAttribute('y2', (y * 40).toString());
+                    line.setAttribute('x2', (x * axisLen).toString());
+                    line.setAttribute('y2', (y * axisLen).toString());
                 };
 
                 transform(shapes.px, vecx.x, -vecx.y);

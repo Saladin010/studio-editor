@@ -2,6 +2,22 @@
  * Pure WebGL/DOM-free bridge command validator shared by studio-bridge.ts and Node tests.
  */
 
+export const isEmbedMode = (searchOrParams?: string | URLSearchParams | null): boolean => {
+    if (!searchOrParams) return false;
+    try {
+        const params =
+            typeof searchOrParams === 'string'
+                ? new URLSearchParams(searchOrParams.startsWith('?') ? searchOrParams.slice(1) : searchOrParams)
+                : searchOrParams;
+        const raw = params.get('embed');
+        if (raw == null) return false;
+        const normalized = raw.trim().toLowerCase();
+        return normalized === '1' || normalized === 'true';
+    } catch {
+        return false;
+    }
+};
+
 const isId = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
 const isVector = (v: unknown, length = 3): v is number[] =>
@@ -212,6 +228,8 @@ export const validCommand = (type: string, p: Record<string, unknown>): boolean 
             return isId(p.instanceId);
         case 'studio:setFurnitureVisible':
             return typeof p.visible === 'boolean';
+        case 'studio:setGridVisible':
+            return typeof p.visible === 'boolean';
         default:
             return (
                 [
@@ -219,7 +237,9 @@ export const validCommand = (type: string, p: Record<string, unknown>): boolean 
                     'studio:getCropBox',
                     'studio:getFloorTilt',
                     'studio:enableSplatPick',
-                    'studio:disableSplatPick'
+                    'studio:disableSplatPick',
+                    'studio:focusActiveRoom',
+                    'studio:focusAllRooms'
                 ].includes(type) && Object.keys(p).length === 0
             );
     }

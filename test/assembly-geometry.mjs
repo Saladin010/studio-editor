@@ -17,7 +17,7 @@ import {
     computeWrapperLocalBound,
     detectWallContacts
 } from './.build/src/bridge/assembly-geometry.js';
-import { validCommand } from './.build/src/bridge/bridge-validation.js';
+import { isEmbedMode, validCommand } from './.build/src/bridge/bridge-validation.js';
 import {
     FurnitureElement,
     buildFurnitureSpawnTransform,
@@ -557,6 +557,30 @@ const checks = {
         assert.equal(validCommand('studio:setFurnitureVisible', { visible: true }), true);
         assert.equal(validCommand('studio:setFurnitureVisible', { visible: false }), true);
         assert.equal(validCommand('studio:setFurnitureVisible', { visible: 'true' }), false);
+    },
+
+    async 'isEmbedMode and new camera/grid bridge commands validate strictly'() {
+        assert.equal(isEmbedMode('?embed=1'), true);
+        assert.equal(isEmbedMode('embed=true'), true);
+        assert.equal(isEmbedMode('?foo=bar&embed=TRUE'), true);
+        assert.equal(isEmbedMode(new URLSearchParams('embed=1')), true);
+        assert.equal(isEmbedMode(new URLSearchParams('embed=true')), true);
+        assert.equal(isEmbedMode('?embed=0'), false);
+        assert.equal(isEmbedMode('?embed=false'), false);
+        assert.equal(isEmbedMode('?foo=bar'), false);
+        assert.equal(isEmbedMode(''), false);
+        assert.equal(isEmbedMode(null), false);
+
+        assert.equal(validCommand('studio:focusActiveRoom', {}), true);
+        assert.equal(validCommand('studio:focusActiveRoom', { extra: 1 }), false);
+
+        assert.equal(validCommand('studio:focusAllRooms', {}), true);
+        assert.equal(validCommand('studio:focusAllRooms', { instanceId: 'r1' }), false);
+
+        assert.equal(validCommand('studio:setGridVisible', { visible: true }), true);
+        assert.equal(validCommand('studio:setGridVisible', { visible: false }), true);
+        assert.equal(validCommand('studio:setGridVisible', {}), false);
+        assert.equal(validCommand('studio:setGridVisible', { visible: 'true' }), false);
     }
 };
 
